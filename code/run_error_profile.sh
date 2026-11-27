@@ -4,9 +4,10 @@
 #   ./run_error_profile.sh <workload> [templates]
 #     workload : cardinality | kepler | csv   (= CARVER | Uniform | Historical;
 #                the names CARVER/Uniform/Historical are accepted too)
-#     templates: comma-separated template numbers (default 1..33)
+#     templates: comma-separated template numbers (default 1..33 but 29, whose
+#                released sample-50.csv another script version wrote)
 #
-# Steps, per template (OUT defaults to ~/RobDP/data/par2qo-ep):
+# Steps, per template (OUT defaults to $ROBDP_HOME/data/par2qo-ep, ROBDP_HOME to ~/RobDP):
 #   0. cached_info/{query_to_local_selection_dict,gen_real_error_params}.json
 #      are rebuilt from the released data if missing (ep_tools/rebuild_meta.py)
 #   1. stage the released split, byte for byte (ep_tools/stage_data.py):
@@ -41,8 +42,8 @@ case $w in
   cardinality|kepler|csv) ;;
   *) echo "unknown workload $w" >&2; exit 2 ;;
 esac
-templates=${2:-$(seq -s, 1 33)}
-OUT=${OUT:-$HOME/RobDP/data/par2qo-ep}
+templates=${2:-$(seq 1 33 | grep -vx 29 | paste -sd, -)}
+OUT=${OUT:-${ROBDP_HOME:-$HOME/RobDP}/data/par2qo-ep}
 JOBS=${JOBS:-2}
 FIX_L=${FIX_L:-1}
 FORCE=${FORCE:-0}
