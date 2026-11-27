@@ -29,6 +29,16 @@ def _pg_conninfo(db_name):
                 dbname=os.environ.get("PAR2QO_DB", db_name))
 
 
+def _explain_analyze():
+    # RobDP: PAR2QO_EXPLAIN_TIMING=off runs EXPLAIN (ANALYZE, TIMING off):
+    # the same plan and the same "Actual Rows", without a clock read per row
+    # and plan node; "Actual Total Time" is then missing from the plan, so it
+    # only suits the callers that read rows (the error-profile generator).
+    if os.environ.get("PAR2QO_EXPLAIN_TIMING", "on").lower() in ("off", "0", "false"):
+        return "EXPLAIN (ANALYZE, TIMING off, SUMMARY, COSTS, FORMAT JSON)"
+    return "EXPLAIN (ANALYZE, SUMMARY, COSTS, FORMAT JSON)"
+
+
 def _explain_json_via_psql(db_name, sql, limit_time, limit_worker):
     # RobDP: the same EXPLAIN (ANALYZE, ..., FORMAT JSON) and SET commands as
     # the psycopg2 path below, run through psql for machines without
@@ -40,7 +50,7 @@ def _explain_json_via_psql(db_name, sql, limit_time, limit_worker):
         stmts.append(f"SET statement_timeout = {limit_time};")
     if limit_worker:
         stmts.append("SET max_parallel_workers_per_gather = 0;")
-    stmts.append("EXPLAIN (ANALYZE, SUMMARY, COSTS, FORMAT JSON)\n" + sql)
+    stmts.append(_explain_analyze() + "\n" + sql)
     out = subprocess.run([psql, "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1",
                           "-h", ci["host"], "-p", str(ci["port"]), "-U", ci["user"], "-d", ci["dbname"],
                           "-c", "\n".join(stmts)],
@@ -61,7 +71,7 @@ def get_real_latency(db_name, sql, hint=None, times=5, inject=False, output_plan
     if inject:
         os.system("cp ./cardinality/new_single.txt ../imdb/")
 
-    explain = "EXPLAIN (ANALYZE, SUMMARY, COSTS, FORMAT JSON)"
+    explain = _explain_analyze()
     latency_list = []
     rows_list = []
     

@@ -43,6 +43,10 @@
 #   retried by the next run), FIX_L (default 1; 0 = the released code's "_l"
 #   querylets), FORCE (default 0: keep the profiles an earlier run wrote;
 #   1: regenerate every profile and forget the timeouts)
+#   EXPLAIN_TIMING (default off: EXPLAIN (ANALYZE, TIMING off), the same rows
+#   without a clock read per row and plan node; on = the released statements),
+#   QUIET (default 1: the per-querylet logs keep only stderr, i.e. errors;
+#   0 = also the generator's prints),
 #   SEED (default 42: seeds the generator, so a profile is the same file on
 #   every machine; the released code is unseeded, which only changes the order
 #   of the lines; '' = unseeded)
@@ -69,6 +73,8 @@ TEMP_FILE_LIMIT=${TEMP_FILE_LIMIT-2GB}
 FIX_L=${FIX_L:-1}
 FORCE=${FORCE:-0}
 SEED=${SEED-42}
+QUIET=${QUIET:-1}
+export PAR2QO_EXPLAIN_TIMING=${EXPLAIN_TIMING:-off}
 PY=${PY:-/usr/bin/python3}
 export PAR2QO_PGHOST=${PAR2QO_PGHOST:-/tmp} PAR2QO_PGPORT=${PAR2QO_PGPORT:-5432} \
        PAR2QO_PGUSER=${PAR2QO_PGUSER:-$USER} PAR2QO_DB=${PAR2QO_DB:-imdb} PAR2QO_PSQL=${PAR2QO_PSQL:-psql}
@@ -90,7 +96,7 @@ if (( QLET_TIMEOUT > 0 )) && ! command -v timeout >/dev/null; then
 fi
 
 echo "workload $w, templates $templates"
-echo "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, OUT=$OUT"
+echo "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, OUT=$OUT"
 $psqlc -c "select 1" >/dev/null || exit 1
 
 # 0. metadata
@@ -164,8 +170,9 @@ worker() {
   local q=$1 k=$2 t0=$EPOCHSECONDS app="ep_${1}_${2}" rc
   mkdir -p $QL/$q-0
   local tcmd=(); (( QLET_TIMEOUT > 0 )) && tcmd=(timeout -k 30 $QLET_TIMEOUT)
+  local out=$QL/$q-0/$k.log; [ "$QUIET" = 1 ] && out=/dev/null
   PGAPPNAME=${app[1,63]} $tcmd $PY gen_real_error_pqo.py --q $q --t 0 --n 50 --workload $w --gen_err_profile \
-      --base_path $BASE/ --only $k $fixflag $seedflag > $QL/$q-0/$k.log 2>&1
+      --base_path $BASE/ --only $k $fixflag $seedflag > $out 2> $QL/$q-0/$k.log
   rc=$?
   local secs=$(( EPOCHSECONDS - t0 ))
   profile $q $k
@@ -177,7 +184,7 @@ worker() {
   elif (( rc != 0 )) || [ ! -f $REPLY ]; then
     rm -f $REPLY.tmp
     echo "fail $secs rc=$rc" > $ST/$q.$k
-  elif grep -q "WARNING: no usable point" $QL/$q-0/$k.log; then
+  elif [ ! -s $REPLY ]; then             # no usable point: empty profile
     echo "empty $secs" > $ST/$q.$k
   else
     echo "ok $secs" > $ST/$q.$k
