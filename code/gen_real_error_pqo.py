@@ -1,11 +1,22 @@
 
 from postgres import *
 from psql_explain_decoder import *
-from prep_error_list import plot_error, cal_rel_error
+try:
+    from prep_error_list import plot_error, cal_rel_error
+except ImportError:  # RobDP: prep_error_list.py is not in the released repo
+    plot_error = None
+    from utility import cal_rel_error
 from querylets import *
 
-from sklearn.neighbors import KernelDensity
+try:
+    from sklearn.neighbors import KernelDensity  # only used by plot_pdf
+except ImportError:
+    KernelDensity = None
 import random
+import math
+import os
+import json
+import time
 import pandas as pd
 import copy
 import logging
@@ -17,6 +28,17 @@ import re
 kk = '1=1'
 cache_right = {}
 db = 'imdb'
+# RobDP switches, set from the command line in __main__:
+#   FIX_L: in an "_l" querylet the predicate is on the left table, but the
+#     released code passes it as kk and every "_l" template only uses {cc}
+#     (= '1=1'), so the join ran without the predicate.  FIX_L swaps the two
+#     conditions, as the code's own (unused) l_r_b loop below does.
+#   PLOT: plot_pdf() needs sklearn and prep_error_list.py; off by default.
+#   OUT_NAME: file name override (two single-table "it" querylets of one
+#     template both wrote it.txt in the released code).
+FIX_L = False
+PLOT = False
+OUT_NAME = None
 # global num
 # query_id = 7
 # t_id = 1
@@ -193,7 +215,10 @@ def gen_real_error(db: str, # name of databse
             # for id_1, left_condition in enumerate(left_conditions):
             #     for id_2, right_condition in enumerate(right_conditions):
                 # right_condition = "k.keyword ='character-name-in-title'"
-                template = querylet(db, left_condition, right_condition, querylet_name)
+                if FIX_L and not SINGLE_TABLE_QUERYLET and right == 'x' and left != 'x':
+                    template = querylet(db, right_condition, left_condition, querylet_name)
+                else:
+                    template = querylet(db, left_condition, right_condition, querylet_name)
                 print(left_condition, right_condition, querylet_name)
                 # print(template)
 
@@ -216,7 +241,7 @@ def gen_real_error(db: str, # name of databse
                     print(template)
                     data = cal_local_selectivity(template, template_full)
 
-                file_name_to_save_real_error = querylet_name.split('template_')[1]+'-q'+str(query_id)+'-t'+str(t_id)
+                file_name_to_save_real_error = (OUT_NAME or querylet_name.split('template_')[1])+'-q'+str(query_id)+'-t'+str(t_id)
 
                 # print(template, template_full, file_name_to_save_real_error)
 
@@ -228,13 +253,25 @@ def gen_real_error(db: str, # name of databse
 
             if len(data_list) > 0:
                 break
+            # RobDP: without sampling (<= 50 conditions per side) every pass
+            # runs the same combinations, so the released loop never ends
+            # when they all fail; stop and write an empty profile.
+            if len(condition_dict[left]) <= 50 and len(condition_dict[right]) <= 50:
+                print(f"WARNING: no usable point for {querylet_name}")
+                file_name_to_save_real_error = (OUT_NAME or querylet_name.split('template_')[1])+'-q'+str(query_id)+'-t'+str(t_id)
+                break
         output = [str(data[0]) +" "+ str(data[1]) for data in data_list]
         print(output)
         # input()
         save_to = f'{base_path}{query_id}-{t_id}_{workload}/error_profile/{file_name_to_save_real_error}-{num}.txt'
-        with open(save_to, 'w') as fp:
+        os.makedirs(os.path.dirname(save_to), exist_ok=True)
+        # RobDP: write then rename, so an interrupted run never leaves a
+        # truncated profile (run_error_profile.sh resumes on existing files)
+        with open(save_to + '.tmp', 'w') as fp:
             fp.write('\n'.join(output))
-        plot_pdf(query_id, save_to)
+        os.replace(save_to + '.tmp', save_to)
+        if PLOT:
+            plot_pdf(query_id, save_to)
         return
 
         for right in condition_dict.keys():
@@ -776,6 +813,14 @@ if __name__ == "__main__":
     parser.add_argument('--gen_meta_info', action='store_true', help='generate error profile')
     parser.add_argument('--manual', action='store_true', help='manually generate error profile')
     parser.add_argument('--base_path', default=None, type=str, help='base path to raw data folder, inside should be in the form of q-t_workload')
+    # RobDP options (the released code inferred split/instance from base_path
+    # and read a params file that is not in the repo)
+    parser.add_argument('--params_file', default=None, type=str, help='querylet params json (default cached_info/gen_real_error_params.json)')
+    parser.add_argument('--split', default=None, type=str, help='robustness split (category/random/sliding); none = base database')
+    parser.add_argument('--instance', default=None, type=str, help='robustness instance, e.g. db_instance_1')
+    parser.add_argument('--only', default=None, type=str, help='comma-separated querylet keys to generate (default all)')
+    parser.add_argument('--fix_l', action='store_true', help='apply the left predicate in "_l" querylets (see FIX_L)')
+    parser.add_argument('--plot', action='store_true', help='also plot the profiles (needs sklearn, prep_error_list.py)')
 
     args = parser.parse_args()
     if args.q is None:
@@ -792,13 +837,14 @@ if __name__ == "__main__":
         gen_meta_info = args.gen_meta_info
         manual = args.manual
         base_path = args.base_path
-        basic, split, instance = True, None, None
+        split, instance = args.split, args.instance
+        basic = split is None
         if base_path is None:
             base_path = "/home/lsh/PARQO_backend/data/imdb-new/"
-        else:
-            split = base_path.split("/")[-3]
-            instance = base_path.split("/")[-2]
-            basic = False
+        if not base_path.endswith('/'):
+            base_path += '/'
+    FIX_L = args.fix_l
+    PLOT = args.plot
     #/home/lsh/PARQO_backend/data/imdb-robustness/category/db_instance_1/3-0_csv/error_profile/k-q3-t0-50.txt
     log_fname = f"{base_path}{q}-{t}_{workload}/log/error-profile-{q}-{t}.log"
     log_dir = os.path.dirname(log_fname)
@@ -816,21 +862,28 @@ if __name__ == "__main__":
         start = time.time()
         path = f'{base_path}{q}-{t}_{workload}/error_profile/'
         if split is None:
-            fn = "cached_info/gen_real_error_params.json"
+            fn = args.params_file or "cached_info/gen_real_error_params.json"
             key = f'{q}-{t}'
         else:
-            fn = "cached_info/gen_real_error_params_rob.json"
+            fn = args.params_file or "cached_info/gen_real_error_params_rob.json"
             key = f'{q}-{t}-{split}-{instance}'
         with open(fn, "r") as f:
             results = json.load(f)
+        only = set(args.only.split(',')) if args.only else None
         for qlet, error_info in results[key].items():
+            if only is not None and qlet not in only:
+                continue
             cache_right = {}
             param_data = error_info
             print(f'Generating error profile for {qlet}')
             print(f'Parameters are {param_data}')
             # Unpack the parameter data into variables
-            left, left_qlet_name, right, right_qlet_name, querylet_name, single_table_querylet = param_data
-            
+            left, left_qlet_name, right, right_qlet_name, querylet_name, single_table_querylet = param_data[:6]
+            # RobDP: keys of the reconstructed params file are output names
+            # (the released file used dimension ids)
+            OUT_NAME = None if qlet.isdigit() else qlet
+            t0 = time.time()
+
             # Call the 'gen_real_error' function with unpacked parameters
             gen_real_error(
                 db='imdb',  # Database name
@@ -848,6 +901,7 @@ if __name__ == "__main__":
                 split=split,
                 instance=instance
             )
+            logging.info(f"querylet {qlet}: {time.time() - t0:.1f}s")
         logging.info(f"Generating error profile at {path} for sample-{num}.csv: {time.time() - start}")
     if manual:
         with open("cached_info/gen_real_error_params_manual.json", "r") as f:

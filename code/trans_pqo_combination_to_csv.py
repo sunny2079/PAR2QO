@@ -50,8 +50,10 @@ import json
 #     '2-0': ['cn', 'k'],
 #     '1a': ['ct', 'it_miidx', 'mc']}
 
-with open("cached_info/query_to_local_selection_dict.json", 'r') as f:
-        query_to_local_selection_dict = json.load(f)
+# RobDP: loaded in __main__ from --dict_file (the released code read this
+# file at import time, and the file is not in the repo; ep_tools/rebuild_meta.py
+# reconstructs it from the existing sample-*.csv files).
+query_to_local_selection_dict = None
 
 
 def remove_last_comma(string):
@@ -141,6 +143,7 @@ if __name__ == "__main__":
     parser.add_argument('--n', type=int, help='Number of samples')
     parser.add_argument('--workload', type=str, help='workload')
     parser.add_argument('--base_path', type=str, help='base path to raw data folder, inside should be in the form of q-t_workload')    
+    parser.add_argument('--dict_file', type=str, default='cached_info/query_to_local_selection_dict.json', help='column -> table map of the training txt')
 
     args = parser.parse_args()
     if args.q is None:
@@ -156,6 +159,10 @@ if __name__ == "__main__":
         base_path = args.base_path
         if base_path is None:
             base_path='/home/lsh/PARQO_backend/data/imdb-new/'
+    with open(args.dict_file, 'r') as f:
+        query_to_local_selection_dict = json.load(f)
+    if not base_path.endswith('/'):
+        base_path += '/'
     log_fname = f"{base_path}/{q}-{t}_{workload}/log/collecting-data-{q}-{t}.log"
 
     log_dir = os.path.dirname(log_fname)

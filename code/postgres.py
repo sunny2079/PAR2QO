@@ -1,5 +1,9 @@
 import subprocess
-import psycopg2
+import json
+try:
+    import psycopg2
+except ImportError:  # RobDP: fall back to psql, see _explain_json_via_psql
+    psycopg2 = None
 import os
 from psql_explain_decoder import *
 import numpy as np
@@ -15,12 +19,47 @@ def DropBufferCache(cursor_):
     cursor_.execute('DISCARD ALL;')
 
 
+def _pg_conninfo(db_name):
+    # RobDP: the connection comes from the environment instead of being
+    # hard-coded.  PAR2QO_DB overrides the database name the callers pass
+    # (they pass 'imdbloadbase').
+    return dict(host=os.environ.get("PAR2QO_PGHOST", "/tmp"),
+                port=os.environ.get("PAR2QO_PGPORT", "5432"),
+                user=os.environ.get("PAR2QO_PGUSER", os.environ.get("USER", "postgres")),
+                dbname=os.environ.get("PAR2QO_DB", db_name))
+
+
+def _explain_json_via_psql(db_name, sql, limit_time, limit_worker):
+    # RobDP: the same EXPLAIN (ANALYZE, ..., FORMAT JSON) and SET commands as
+    # the psycopg2 path below, run through psql for machines without
+    # psycopg2.  Returns what cursor.fetchall() returns: [(plan_json,)].
+    ci = _pg_conninfo(db_name)
+    psql = os.environ.get("PAR2QO_PSQL", "psql")
+    stmts = ["SET enable_material = off;"]
+    if limit_time:
+        stmts.append(f"SET statement_timeout = {limit_time};")
+    if limit_worker:
+        stmts.append("SET max_parallel_workers_per_gather = 0;")
+    stmts.append("EXPLAIN (ANALYZE, SUMMARY, COSTS, FORMAT JSON)\n" + sql)
+    out = subprocess.run([psql, "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1",
+                          "-h", ci["host"], "-p", str(ci["port"]), "-U", ci["user"], "-d", ci["dbname"],
+                          "-c", "\n".join(stmts)],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"psql failed: {out.stderr.strip()}\nSQL: {sql}")
+    return [(json.loads(out.stdout),)]
+
+
 def get_real_latency(db_name, sql, hint=None, times=5, inject=False, output_plan=False, query_id=None, return_json=False, limit_time=10000, limit_worker=False, drop_buffer=True):
     # TODO inject or not is meaning less
-    conn = psycopg2.connect(host="/tmp", dbname=db_name, user="hx68")
+    if psycopg2 is None:
+        assert return_json and not inject and not hint, "psql fallback only supports return_json"
+        return _explain_json_via_psql(db_name, sql, limit_time, limit_worker)
+    conn = psycopg2.connect(**_pg_conninfo(db_name))
     conn.set_session(autocommit=True)
     cursor_ = conn.cursor()
-    os.system("cp ./cardinality/new_single.txt ../imdb/")
+    if inject:
+        os.system("cp ./cardinality/new_single.txt ../imdb/")
 
     explain = "EXPLAIN (ANALYZE, SUMMARY, COSTS, FORMAT JSON)"
     latency_list = []
@@ -32,7 +71,8 @@ def get_real_latency(db_name, sql, hint=None, times=5, inject=False, output_plan
             cursor_.execute("SET ml_cardest_enabled=true;")
             cursor_.execute("SET query_no=0;")
             cursor_.execute("SET ml_cardest_fname='new_single.txt';")
-        cursor_.execute("LOAD 'pg_hint_plan';")
+        if hint:  # RobDP: pg_hint_plan is only needed for hints
+            cursor_.execute("LOAD 'pg_hint_plan';")
         cursor_.execute('SET enable_material = off;')
         # cursor_.execute('SET top_n = 0;')
         if limit_time:
