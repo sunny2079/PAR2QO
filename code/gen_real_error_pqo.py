@@ -821,6 +821,7 @@ if __name__ == "__main__":
     parser.add_argument('--only', default=None, type=str, help='comma-separated querylet keys to generate (default all)')
     parser.add_argument('--fix_l', action='store_true', help='apply the left predicate in "_l" querylets (see FIX_L)')
     parser.add_argument('--plot', action='store_true', help='also plot the profiles (needs sklearn, prep_error_list.py)')
+    parser.add_argument('--seed', type=int, default=None, help='RobDP: seed the random module (the released code shuffles the condition pairs unseeded, so only the order of the profile lines changes run to run)')
 
     args = parser.parse_args()
     if args.q is None:
@@ -845,6 +846,8 @@ if __name__ == "__main__":
             base_path += '/'
     FIX_L = args.fix_l
     PLOT = args.plot
+    if args.seed is not None:
+        random.seed(args.seed)
     #/home/lsh/PARQO_backend/data/imdb-robustness/category/db_instance_1/3-0_csv/error_profile/k-q3-t0-50.txt
     log_fname = f"{base_path}{q}-{t}_{workload}/log/error-profile-{q}-{t}.log"
     log_dir = os.path.dirname(log_fname)
