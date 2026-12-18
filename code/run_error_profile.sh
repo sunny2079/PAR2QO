@@ -47,6 +47,13 @@
 #   without a clock read per row and plan node; on = the released statements),
 #   QUIET (default 1: the per-querylet logs keep only stderr, i.e. errors;
 #   0 = also the generator's prints),
+#   FASTCOUNT (default 1: ep_tools/fastcount.py counts the rows of one- and
+#   two-table querylet SQL in batched GROUP BY scans and takes the estimate
+#   from plain EXPLAIN, instead of running every join in full; the same
+#   numbers, so the same profile files; 0 = the released EXPLAIN ANALYZE of
+#   every SQL), FASTCOUNT_CHECK (default 0; 1 = also run the released path
+#   for every counted SQL and stop on a difference), COUNT_WORK_MEM
+#   (work_mem of the counting queries only, default 1GB),
 #   SEED (default 42: seeds the generator, so a profile is the same file on
 #   every machine; the released code is unseeded, which only changes the order
 #   of the lines; '' = unseeded)
@@ -75,6 +82,7 @@ FORCE=${FORCE:-0}
 SEED=${SEED-42}
 QUIET=${QUIET:-1}
 export PAR2QO_EXPLAIN_TIMING=${EXPLAIN_TIMING:-off}
+export PAR2QO_FASTCOUNT=${FASTCOUNT:-1} PAR2QO_FASTCOUNT_CHECK=${FASTCOUNT_CHECK:-0} PAR2QO_COUNT_WORK_MEM=${COUNT_WORK_MEM:-1GB}
 PY=${PY:-/usr/bin/python3}
 export PAR2QO_PGHOST=${PAR2QO_PGHOST:-/tmp} PAR2QO_PGPORT=${PAR2QO_PGPORT:-5432} \
        PAR2QO_PGUSER=${PAR2QO_PGUSER:-$USER} PAR2QO_DB=${PAR2QO_DB:-imdb} PAR2QO_PSQL=${PAR2QO_PSQL:-psql}
@@ -96,7 +104,7 @@ if (( QLET_TIMEOUT > 0 )) && ! command -v timeout >/dev/null; then
 fi
 
 echo "workload $w, templates $templates"
-echo "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, OUT=$OUT"
+echo "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, FASTCOUNT=$PAR2QO_FASTCOUNT, OUT=$OUT"
 $psqlc -c "select 1" >/dev/null || exit 1
 
 # 0. metadata

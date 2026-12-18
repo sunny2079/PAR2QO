@@ -39,6 +39,9 @@ db = 'imdb'
 FIX_L = False
 PLOT = False
 OUT_NAME = None
+# RobDP: ep_tools/fastcount.Counter, set in __main__ (PAR2QO_FASTCOUNT=0: None,
+#   every count runs the released EXPLAIN ANALYZE)
+COUNTER = None
 # global num
 # query_id = 7
 # t_id = 1
@@ -211,31 +214,44 @@ def gen_real_error(db: str, # name of databse
             combinations = list(itertools.product(enumerate(left_conditions), enumerate(right_conditions)))[:100]
             random.shuffle(combinations)
 
-            for (id_1, left_condition), (id_2, right_condition) in combinations:
-            # for id_1, left_condition in enumerate(left_conditions):
-            #     for id_2, right_condition in enumerate(right_conditions):
-                # right_condition = "k.keyword ='character-name-in-title'"
+            # RobDP: the SQL of one condition pair, built in one place so that
+            # the counter can count every pair's SQL in a few batched queries
+            # before the loop asks for them one by one (ep_tools/fastcount.py).
+            # Pure string work: no random draws, so the profile is unchanged.
+            def pair_sqls(left_condition, right_condition):
                 if FIX_L and not SINGLE_TABLE_QUERYLET and right == 'x' and left != 'x':
                     template = querylet(db, right_condition, left_condition, querylet_name)
                 else:
                     template = querylet(db, left_condition, right_condition, querylet_name)
-                print(left_condition, right_condition, querylet_name)
-                # print(template)
-
                 if not SINGLE_TABLE_QUERYLET:
                     left_template = querylet(db, right_condition, left_condition, 'template_'+left_qlet_name)
                     right_template = querylet(db, left_condition, right_condition, 'template_'+right_qlet_name)
                     if split is not None:
                         left_template = querylet(db, right_condition, left_condition, 'template_'+left_qlet_name, split=split_name_dict[split], instance=instance_name_dict[instance])
                         right_template = querylet(db, left_condition, right_condition, 'template_'+right_qlet_name, split=split_name_dict[split], instance=instance_name_dict[instance])
+                    return template, left_template, right_template
+                template_full = querylet(db, left_condition, right_condition, querylet_name.replace("1","").replace("2","") + '_full')
+                if split is not None:
+                    template_full = querylet(db, left_condition, right_condition, querylet_name.replace("1","").replace("2","") + '_full', split=split_name_dict[split], instance=instance_name_dict[instance])
+                return template, template_full
+
+            if COUNTER is not None:
+                COUNTER.prefetch([q for (_, lc), (_, rc) in combinations for q in pair_sqls(lc, rc)])
+
+            for (id_1, left_condition), (id_2, right_condition) in combinations:
+            # for id_1, left_condition in enumerate(left_conditions):
+            #     for id_2, right_condition in enumerate(right_conditions):
+                # right_condition = "k.keyword ='character-name-in-title'"
+                print(left_condition, right_condition, querylet_name)
+
+                if not SINGLE_TABLE_QUERYLET:
+                    template, left_template, right_template = pair_sqls(left_condition, right_condition)
                     print(left_template, right_template)
                     print(template)
                     data = cal_join_selectivity(template, left_template, right_template, id_2)
 
                 if SINGLE_TABLE_QUERYLET:
-                    template_full = querylet(db, left_condition, right_condition, querylet_name.replace("1","").replace("2","") + '_full')
-                    if split is not None:
-                        template_full = querylet(db, left_condition, right_condition, querylet_name.replace("1","").replace("2","") + '_full', split=split_name_dict[split], instance=instance_name_dict[instance])
+                    template, template_full = pair_sqls(left_condition, right_condition)
                     print(querylet_name)
                     print(template_full)
                     print(template)
@@ -531,6 +547,14 @@ def cal_local_selectivity(local_template, full_table_template):
 
 
 def get_est_act_count(template):
+    # RobDP: the counter gives the same (Plan Rows, Actual Rows) without
+    # running the joins; it falls back to released_est_act_count().
+    if COUNTER is not None:
+        return COUNTER.get(template)
+    return released_est_act_count(template)
+
+
+def released_est_act_count(template):
     if db=='imdb':
         join_plans = get_real_latency('imdbloadbase', template, times=1, return_json=True, limit_time=False, limit_worker=True, drop_buffer=False)
     else:
@@ -848,6 +872,9 @@ if __name__ == "__main__":
     PLOT = args.plot
     if args.seed is not None:
         random.seed(args.seed)
+    import postgres as _pg
+    from ep_tools.fastcount import from_env as _fastcount
+    COUNTER = _fastcount(_pg._pg_conninfo('imdbloadbase'), released_est_act_count)
     #/home/lsh/PARQO_backend/data/imdb-robustness/category/db_instance_1/3-0_csv/error_profile/k-q3-t0-50.txt
     log_fname = f"{base_path}{q}-{t}_{workload}/log/error-profile-{q}-{t}.log"
     log_dir = os.path.dirname(log_fname)
@@ -905,6 +932,8 @@ if __name__ == "__main__":
                 instance=instance
             )
             logging.info(f"querylet {qlet}: {time.time() - t0:.1f}s")
+            if COUNTER is not None:
+                logging.info(f"querylet {qlet} counter: {COUNTER.stats}")
         logging.info(f"Generating error profile at {path} for sample-{num}.csv: {time.time() - start}")
     if manual:
         with open("cached_info/gen_real_error_params_manual.json", "r") as f:
