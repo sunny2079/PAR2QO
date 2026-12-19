@@ -44,7 +44,10 @@
 #   RETRY_TIMEOUT (default 0), TEMP_FILE_LIMIT (per query, default 2GB, guards
 #   the disk; '' = server setting; a querylet that hits it fails and is
 #   retried by the next run), FIX_L (default 1; 0 = the released code's "_l"
-#   querylets), FORCE (default 0: keep the profiles an earlier run wrote;
+#   querylets), FIX_OR (default 1: a condition whose top level is an OR, i.e.
+#   template 7's n conditions, goes into the querylet SQL in parentheses, as in
+#   the query; 0 = the released SQL, where that OR spans the join and
+#   n_an_both / n_ci_l / pi_n_both count a near cross product), FORCE (default 0: keep the profiles an earlier run wrote;
 #   1: regenerate every profile and forget the timeouts)
 #   EXPLAIN_TIMING (default off: EXPLAIN (ANALYZE, TIMING off), the same rows
 #   without a clock read per row and plan node; on = the released statements),
@@ -87,6 +90,7 @@ QLET_TIMEOUT=${QLET_TIMEOUT:-1800}
 RETRY_TIMEOUT=${RETRY_TIMEOUT:-0}
 TEMP_FILE_LIMIT=${TEMP_FILE_LIMIT-2GB}
 FIX_L=${FIX_L:-1}
+FIX_OR=${FIX_OR:-1}
 FORCE=${FORCE:-0}
 SEED=${SEED-42}
 QUIET=${QUIET:-1}
@@ -120,6 +124,7 @@ clear_block() {         # erase the progress block, cursor at its first column
 say() { clear_block; print -r -- "$*"; print -r -- "$*" >> $RUNLOG }
 print -r -- "=== $(date '+%F %T') $0 $*" >> $RUNLOG
 fixflag=(); [ "$FIX_L" = 1 ] && fixflag=(--fix_l)
+orflag=(); [ "$FIX_OR" = 1 ] && orflag=(--fix_or)
 seedflag=(); [ -n "$SEED" ] && seedflag=(--seed $SEED)
 psqlc=($PAR2QO_PSQL -X -At -h $PAR2QO_PGHOST -p $PAR2QO_PGPORT -U $PAR2QO_PGUSER -d $PAR2QO_DB)
 if (( QLET_TIMEOUT > 0 )) && ! command -v timeout >/dev/null; then
@@ -127,7 +132,7 @@ if (( QLET_TIMEOUT > 0 )) && ! command -v timeout >/dev/null; then
 fi
 
 say "workload $w, templates $templates"
-say "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, FASTCOUNT=$PAR2QO_FASTCOUNT, OUT=$OUT"
+say "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, FIX_OR=$FIX_OR, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, FASTCOUNT=$PAR2QO_FASTCOUNT, OUT=$OUT"
 $psqlc -c "select 1" >/dev/null || exit 1
 
 # 0. metadata
@@ -209,7 +214,7 @@ worker() {
   mkdir -p $CA/$q-0
   PAR2QO_CACHE=$cache PAR2QO_PROGRESS=$PG/$q.$k \
   PGAPPNAME=${app[1,63]} $tcmd $PY gen_real_error_pqo.py --q $q --t 0 --n 50 --workload $w --gen_err_profile \
-      --base_path $BASE/ --only $k $fixflag $seedflag > $out 2> $QL/$q-0/$k.log
+      --base_path $BASE/ --only $k $fixflag $orflag $seedflag > $out 2> $QL/$q-0/$k.log
   rc=$?
   local secs=$(( EPOCHSECONDS - t0 ))
   profile $q $k

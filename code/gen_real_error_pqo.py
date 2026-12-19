@@ -37,6 +37,24 @@ db = 'imdb'
 #   OUT_NAME: file name override (two single-table "it" querylets of one
 #     template both wrote it.txt in the released code).
 FIX_L = False
+# RobDP FIX_OR: every condition of template 7 (all three workloads) is
+#   "n.gender = 'f' OR (n.gender = 'm' AND n.name LIKE '...')": the query
+#   template has "AND (<it>)", but the released condition files keep only the
+#   inside (PAR2QO's converter, carver/0_param_PQO_predicate_generate_OR.py,
+#   finds only un-nested "(a OR b)" groups, and T7's is nested).  Pasted into
+#   "WHERE {cc} AND {kk} AND a.x = b.y" the OR then binds loosest: one OR arm
+#   has no join clause, so n_an_both / n_ci_l / pi_n_both count a near cross
+#   product and never finish.  FIX_OR puts a condition whose top level is an
+#   OR in parentheses; no other condition changes, so no other SQL changes.
+FIX_OR = False
+
+
+def paren_top_or(cond):
+    from ep_tools.fastcount import _split_top
+    parts = _split_top(cond, 'or')
+    if parts is not None and len(parts) > 1:
+        return f'({cond})'
+    return cond
 PLOT = False
 OUT_NAME = None
 # RobDP: ep_tools/fastcount.Counter, set in __main__ (PAR2QO_FASTCOUNT=0: None,
@@ -184,7 +202,7 @@ def gen_real_error(db: str, # name of databse
         for _, row in local_selections_grouped.get_group(table).iterrows():
             if row['Condition'] == '1=1':
                 continue
-            condition_dict[table].append(row['Condition'])
+            condition_dict[table].append(paren_top_or(row['Condition']) if FIX_OR else row['Condition'])
             frequency_dict[table].append(int(row['Frequency']))
     condition_dict['x'] = ['1=1']
     
@@ -849,6 +867,7 @@ if __name__ == "__main__":
     parser.add_argument('--instance', default=None, type=str, help='robustness instance, e.g. db_instance_1')
     parser.add_argument('--only', default=None, type=str, help='comma-separated querylet keys to generate (default all)')
     parser.add_argument('--fix_l', action='store_true', help='apply the left predicate in "_l" querylets (see FIX_L)')
+    parser.add_argument('--fix_or', action='store_true', help='parenthesise a condition whose top level is an OR (see FIX_OR)')
     parser.add_argument('--plot', action='store_true', help='also plot the profiles (needs sklearn, prep_error_list.py)')
     parser.add_argument('--seed', type=int, default=None, help='RobDP: seed the random module (the released code shuffles the condition pairs unseeded, so only the order of the profile lines changes run to run)')
 
@@ -874,6 +893,7 @@ if __name__ == "__main__":
         if not base_path.endswith('/'):
             base_path += '/'
     FIX_L = args.fix_l
+    FIX_OR = args.fix_or
     PLOT = args.plot
     if args.seed is not None:
         random.seed(args.seed)
