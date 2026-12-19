@@ -26,6 +26,19 @@ Every (est, act) is cached by SQL text for the life of the process, so the
 left side of a "both" querylet and the full table of a single-table querylet
 run once instead of once per condition pair.
 
+Resuming inside a querylet: with PAR2QO_CACHE set, every number is also
+appended to that file (one JSON line per SQL as soon as its counting query,
+EXPLAIN batch or fallback finishes) and read back when the process starts,
+so a querylet that was stopped (Ctrl-C, timeout, crash) skips the counting
+queries that already finished.  The first line holds the statistics
+fingerprint (PAR2QO_STATS_MD5); a file written under other statistics is
+set aside, not read.  The numbers are the same either way, so the profile is
+the same file.
+
+Progress: with PAR2QO_PROGRESS set, "<stage> <done> <total>" is written to
+that file while the batch runs (one unit = one counting query, EXPLAIN batch
+or fallback SQL), for run_error_profile.sh's per-querylet bar.
+
 Environment:
   PAR2QO_FASTCOUNT        1 (default) use this module; 0 = the released path
   PAR2QO_FASTCOUNT_CHECK  1 = also run the fallback for every batched SQL and
@@ -33,18 +46,85 @@ Environment:
   PAR2QO_COUNT_WORK_MEM   work_mem of the counting queries only (default 1GB;
                           the est session keeps the server setting)
   PAR2QO_SQL_LOG          append every SQL asked for to this file
+  PAR2QO_CACHE            per-querylet result file to resume from (above)
+  PAR2QO_STATS_MD5        statistics fingerprint the cache file must match
+  PAR2QO_PROGRESS         progress file (above)
 """
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 
 BASE_SETS = ["SET enable_material = off;", "SET max_parallel_workers_per_gather = 0;"]
 SKIP_NODES = ('Aggregate', 'Gather', 'Sort', 'Materialize', 'Hash', 'Gather Merge')
 MARK = '@@fastcount@@'
 MAX_COLS = 200           # count columns per counting query
 AGG_COLS = 8             # per-key count columns of the aggregated side per query
+EXPLAIN_BATCH = 200      # EXPLAINs per psql call
+
+
+class Progress:
+    """'<stage> <done> <total>' in a file, rewritten at most twice a second."""
+
+    def __init__(self, path):
+        self.path, self.last = path, 0.0
+
+    def __call__(self, stage, done, total, force=False):
+        if not self.path:
+            return
+        now = time.monotonic()
+        if not force and done < total and now - self.last < 0.5:
+            return
+        self.last = now
+        tmp = self.path + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(f'{stage} {done} {total}\n')
+        os.replace(tmp, self.path)
+
+
+class ResultCache:
+    """The (est, act) of every SQL a querylet asked for, on disk, to resume."""
+
+    def __init__(self, path, stats):
+        self.path, self.stats, self.f = path, stats or '', None
+        self.loaded = 0
+
+    def load(self, est, act):
+        if not self.path or not os.path.exists(self.path):
+            return
+        with open(self.path) as f:
+            lines = f.read().split('\n')
+        try:
+            head = json.loads(lines[0])
+        except (ValueError, IndexError):
+            head = {}
+        if head.get('stats') != self.stats:
+            os.replace(self.path, self.path + '.stale')
+            print(f'fastcount: {self.path} was written under other statistics; set aside', file=sys.stderr)
+            return
+        for line in lines[1:]:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue                     # the last line of a killed run
+            if 'est' in r:
+                est[r['q']] = r['est']
+            if 'act' in r:
+                act[r['q']] = r['act']
+            self.loaded += 1
+
+    def put(self, sql, **vals):
+        if not self.path:
+            return
+        if self.f is None:
+            new = not os.path.exists(self.path)
+            self.f = open(self.path, 'a')
+            if new:
+                self.f.write(json.dumps({'stats': self.stats}) + '\n')
+        self.f.write(json.dumps(dict(q=sql, **vals)) + '\n')
+        self.f.flush()
 
 
 def plan_node(plan_json):
@@ -187,14 +267,19 @@ class _Psql:
 
 
 class Counter:
-    def __init__(self, conninfo, psql, fallback, check=False, work_mem='1GB', sql_log=None):
+    def __init__(self, conninfo, psql, fallback, check=False, work_mem='1GB', sql_log=None,
+                 cache=None, stats_md5=None, progress=None):
         self.db = _Psql(conninfo, psql)
         self.fallback = fallback        # sql -> (est, act), the released path
         self.check = check
         self.work_mem = work_mem
         self.sql_log = sql_log
         self.est, self.act = {}, {}
-        self.stats = dict(explain=0, batched=0, fallback=0, count_queries=0)
+        self.cache = ResultCache(cache, stats_md5)
+        self.cache.load(self.est, self.act)
+        self.progress = Progress(progress)
+        self.stats = dict(explain=0, batched=0, fallback=0, count_queries=0,
+                          from_cache=self.cache.loaded)
 
     # -- public
     def get(self, sql):
@@ -206,30 +291,61 @@ class Counter:
         return self.est[sql], self.act[sql]
 
     def prefetch(self, sqls):
-        todo = [q for q in dict.fromkeys(sqls) if q not in self.act]
+        """Count and estimate every SQL of sqls not known yet.
+
+        Plans the whole batch first (counting queries, EXPLAIN batches,
+        fallbacks), so the progress file knows the total, then runs it."""
+        todo = [q for q in dict.fromkeys(sqls) if q not in self.act or q not in self.est]
         if not todo:
             return
-        ones, twos, rest = {}, {}, []
+        ones, twos, rest, parsed = {}, {}, [], []
         for q in todo:
             p = parse(q)
             if p is None:
                 rest.append(q)
-            elif p[0] == 'one':
+                continue
+            parsed.append(q)
+            if q in self.act:
+                continue                        # counted by an earlier run, EXPLAIN only
+            if p[0] == 'one':
                 ones.setdefault((p[1], p[2]), {}).setdefault(p[3] or 'TRUE', []).append(q)
             else:
                 twos.setdefault(p[1], {}).setdefault((p[2], p[3]), []).append(q)
-        for key, preds in ones.items():
-            if not self._count_one(key, preds):
-                rest += [q for qs in preds.values() for q in qs]
-        for key, pairs in twos.items():
-            if not self._count_two(key, pairs):
-                rest += [q for qs in pairs.values() for q in qs]
-        batched = [q for q in todo if q in self.act]
-        self._explain(batched)
+        groups = [self._jobs_one(k, v) for k, v in ones.items()] + \
+                 [self._jobs_two(k, v) for k, v in twos.items()]
+        need_est = [q for q in parsed if q not in self.est]
+        n_explain = -(-len(need_est) // EXPLAIN_BATCH)
+        total = n_explain + sum(len(jobs) for _, jobs in groups) + len(rest)
+        done = 0
+        self.progress('count', done, total, force=True)
+        for i in range(0, len(need_est), EXPLAIN_BATCH):
+            self._explain(need_est[i:i + EXPLAIN_BATCH])
+            done += 1
+            self.progress('count', done, total)
+        for members, jobs in groups:
+            for j, (sql, targets) in enumerate(jobs):
+                vals = self._run_counts(sql, len(targets))
+                if vals is None:                # this group runs the released way
+                    total -= len(jobs) - j
+                    fb = [q for q in members if q not in rest]
+                    rest += fb
+                    total += len(fb)
+                    break
+                for qs, v in zip(targets, vals):
+                    for q in qs:
+                        self.act[q] = v
+                        self.cache.put(q, act=v)
+                done += 1
+                self.progress('count', done, total)
+        batched = [q for q in parsed if q not in rest]
         self.stats['batched'] += len(batched)
         for q in rest:
             self.est[q], self.act[q] = self.fallback(q)
+            self.cache.put(q, est=self.est[q], act=self.act[q])
             self.stats['fallback'] += 1
+            done += 1
+            self.progress('count', done, total)
+        self.progress('count', done, total, force=True)
         if self.check:
             for q in batched:
                 ref = tuple(self.fallback(q))
@@ -252,21 +368,18 @@ class Counter:
             return None
         return [int(v) if v != '' else 0 for v in vals]
 
-    def _count_one(self, key, preds):
+    def _jobs_one(self, key, preds):
+        """(members, [(counting sql, [SQLs per result column])])"""
         table, alias = key
         ws = list(preds)
+        jobs = []
         for i in range(0, len(ws), MAX_COLS):
             chunk = ws[i:i + MAX_COLS]
             cols = ', '.join(f'count(*) FILTER (WHERE {w})' for w in chunk)
-            vals = self._run_counts(f'SELECT {cols} FROM {table} AS {alias}', len(chunk))
-            if vals is None:
-                return False
-            for w, v in zip(chunk, vals):
-                for q in preds[w]:
-                    self.act[q] = v
-        return True
+            jobs.append((f'SELECT {cols} FROM {table} AS {alias}', [preds[w] for w in chunk]))
+        return [q for qs in preds.values() for q in qs], jobs
 
-    def _count_two(self, key, pairs):
+    def _jobs_two(self, key, pairs):
         """Rows of t1 a1 JOIN t2 a2 ON a1.c1 = a2.c2 for every (lpred, rpred).
 
         One side (the one with fewer distinct predicates) is counted per join
@@ -285,6 +398,7 @@ class Counter:
             agg, scan, flip = (t2, a2, c2, rps), (t1, a1, c1), False
         ta, aa, ca, aps = agg
         ts, as_, cs = scan
+        jobs = []
         for i in range(0, len(aps), AGG_COLS):
             achunk = aps[i:i + AGG_COLS]
             aidx = {p: j for j, p in enumerate(achunk)}
@@ -304,19 +418,14 @@ class Counter:
                 sql = (f'WITH a AS MATERIALIZED (SELECT {aa}.{ca} AS k, {acols} FROM {ta} AS {aa} '
                        f'WHERE {awhere} GROUP BY 1) '
                        f'SELECT {sums} FROM {ts} AS {as_} JOIN a ON {as_}.{cs} = a.k WHERE {swhere}')
-                vals = self._run_counts(sql, len(chunk))
-                if vals is None:
-                    return False
-                for pr, v in zip(chunk, vals):
-                    for q in pairs[want[pr]]:
-                        self.act[q] = v
-        return True
+                jobs.append((sql, [pairs[want[pr]] for pr in chunk]))
+        return [q for qs in pairs.values() for q in qs], jobs
 
     # -- estimates
     def _explain(self, sqls):
         sqls = [q for q in sqls if q not in self.est]
-        for i in range(0, len(sqls), 200):
-            chunk = sqls[i:i + 200]
+        for i in range(0, len(sqls), EXPLAIN_BATCH):
+            chunk = sqls[i:i + EXPLAIN_BATCH]
             script = list(BASE_SETS)
             for q in chunk:
                 script += ['EXPLAIN (FORMAT JSON) ' + q.strip().rstrip(';') + ';', f'\\echo {MARK}']
@@ -326,6 +435,7 @@ class Counter:
                 raise RuntimeError(f'fastcount: expected {len(chunk)} plans, got {len(plans) - 1}')
             for q, text in zip(chunk, plans):
                 self.est[q] = plan_node(json.loads(text))['Plan Rows']
+                self.cache.put(q, est=self.est[q])
             self.stats['explain'] += len(chunk)
 
 
@@ -335,4 +445,7 @@ def from_env(conninfo, fallback):
     return Counter(conninfo, os.environ.get('PAR2QO_PSQL', 'psql'), fallback,
                    check=os.environ.get('PAR2QO_FASTCOUNT_CHECK', '0') == '1',
                    work_mem=os.environ.get('PAR2QO_COUNT_WORK_MEM', '1GB'),
-                   sql_log=os.environ.get('PAR2QO_SQL_LOG') or None)
+                   sql_log=os.environ.get('PAR2QO_SQL_LOG') or None,
+                   cache=os.environ.get('PAR2QO_CACHE') or None,
+                   stats_md5=os.environ.get('PAR2QO_STATS_MD5') or None,
+                   progress=os.environ.get('PAR2QO_PROGRESS') or None)

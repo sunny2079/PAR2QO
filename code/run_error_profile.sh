@@ -24,8 +24,11 @@
 #   --only <querylet> process each, killed after QLET_TIMEOUT seconds; its
 #   queries are cancelled on the server (application_name ep_<q>_<querylet>).
 #   A querylet that timed out is listed in OUT/logs/<w>/timeouts.txt and skipped
-#   by later runs (RETRY_TIMEOUT=1 tries it again).  Progress bar on a terminal,
-#   one line per finished querylet.
+#   by later runs (RETRY_TIMEOUT=1 tries it again, from where it stopped).
+#   Two-level progress on a terminal: the overall bar, then one bar per running
+#   querylet (its counting queries, or its condition pairs with FASTCOUNT=0);
+#   without a terminal (| tee, nohup) the same, one block a minute.  One line
+#   per finished querylet; these lines also go to OUT/logs/<w>/run.log.
 #   Profiles -> OUT/imdb/<q>-0_<w>/error_profile/
 # Phase C: m3 layout (ep_tools/to_m3.py) -> OUT/m3/<w>/<q>-0/<alias or a=b>.txt
 #   + manifest.csv; summary in OUT/logs/<w>/summary.txt.
@@ -58,7 +61,13 @@
 #   every machine; the released code is unseeded, which only changes the order
 #   of the lines; '' = unseeded)
 # Stopping and resuming: Ctrl-C (cancels the running querylets and their
-# queries), then rerun the same command; finished querylets are kept.
+# queries), then rerun the same command.  Finished querylets are kept (their
+# profile file exists).  A querylet that was stopped part way resumes inside:
+# with FASTCOUNT=1 every (est, act) it got is appended to
+# OUT/logs/<w>/cache/<q>-0/<querylet>.jsonl, read back by the next run, and
+# deleted once the profile is written.  The cache carries the pg_stats
+# fingerprint and is set aside if the statistics changed (ANALYZE).  FORCE=1
+# deletes the caches too.  FASTCOUNT=0 restarts a stopped querylet from zero.
 set -u
 cd "${0:A:h}"
 zmodload zsh/datetime
@@ -93,9 +102,23 @@ M3=$OUT/m3/$w
 ST=$LOG/status          # one file per finished querylet of this run
 QL=$LOG/qlets           # one log per querylet
 TO=$LOG/timeouts.txt    # "<q> <querylet> <seconds>" of the querylets that timed out
-mkdir -p $LOG $M3 $QL
-rm -rf $ST; mkdir -p $ST
+CA=$LOG/cache           # <q>-0/<querylet>.jsonl: the counts of a querylet stopped part way
+PG=$LOG/progress        # <q>.<querylet>: "<stage> <done> <total>" of a running querylet
+RUNLOG=$LOG/run.log
+mkdir -p $LOG $M3 $QL $CA
+rm -rf $ST $PG; mkdir -p $ST $PG
 touch $TO
+[ "$FORCE" = 1 ] && rm -rf $CA/*(N)
+tty=0 cols=160; [ -t 1 ] && { tty=1; cols=$(tput cols 2>/dev/null || echo 160); }
+prev_lines=0            # lines of the progress block on the terminal
+clear_block() {         # erase the progress block, cursor at its first column
+  (( tty && prev_lines )) || return 0
+  (( prev_lines > 1 )) && printf '\e[%dA' $(( prev_lines - 1 ))
+  printf '\r\e[J'
+  prev_lines=0
+}
+say() { clear_block; print -r -- "$*"; print -r -- "$*" >> $RUNLOG }
+print -r -- "=== $(date '+%F %T') $0 $*" >> $RUNLOG
 fixflag=(); [ "$FIX_L" = 1 ] && fixflag=(--fix_l)
 seedflag=(); [ -n "$SEED" ] && seedflag=(--seed $SEED)
 psqlc=($PAR2QO_PSQL -X -At -h $PAR2QO_PGHOST -p $PAR2QO_PGPORT -U $PAR2QO_PGUSER -d $PAR2QO_DB)
@@ -103,8 +126,8 @@ if (( QLET_TIMEOUT > 0 )) && ! command -v timeout >/dev/null; then
   echo "QLET_TIMEOUT needs GNU timeout (coreutils)" >&2; exit 2
 fi
 
-echo "workload $w, templates $templates"
-echo "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, FASTCOUNT=$PAR2QO_FASTCOUNT, OUT=$OUT"
+say "workload $w, templates $templates"
+say "db $PAR2QO_DB at $PAR2QO_PGHOST:$PAR2QO_PGPORT, JOBS=$JOBS, QLET_TIMEOUT=${QLET_TIMEOUT}s, FIX_L=$FIX_L, SEED=$SEED, EXPLAIN_TIMING=$PAR2QO_EXPLAIN_TIMING, QUIET=$QUIET, FASTCOUNT=$PAR2QO_FASTCOUNT, OUT=$OUT"
 $psqlc -c "select 1" >/dev/null || exit 1
 
 # 0. metadata
@@ -125,26 +148,27 @@ $psqlc -c "
          '|' order by tablename, attname)) from pg_stats where schemaname = 'public';
   select 'reltuples ' || string_agg(relname || '=' || reltuples::bigint, ' ' order by relname)
     from pg_class where relkind = 'r' and relnamespace = 'public'::regnamespace;" > $M3/stats_fingerprint.txt
-grep "pg_stats md5" $M3/stats_fingerprint.txt
+say "$(grep 'pg_stats md5' $M3/stats_fingerprint.txt)"
+export PAR2QO_STATS_MD5=$(sed -n 's/^pg_stats md5 //p' $M3/stats_fingerprint.txt)
 
 profile() { REPLY=$BASE/$1-0_$w/error_profile/$2-q$1-t0-50.txt }
 
 # ---- Phase A: work list
 typeset -a work         # "q k"
-typeset -A nrun nkept nskip ntodo_to note
-echo "== preparing (sample-50.csv, runnable querylets)"
+typeset -A nrun nkept nskip ntodo_to npart note
+say "== preparing (sample-50.csv, runnable querylets)"
 for q in ${(s:,:)templates}; do
   d=$BASE/$q-0_$w
   note[$q]=""
-  if [ ! -d $d/raw_data ]; then note[$q]="not staged"; echo "  $q-0: not staged"; continue; fi
+  if [ ! -d $d/raw_data ]; then note[$q]="not staged"; say "  $q-0: not staged"; continue; fi
   $PY trans_pqo_combination_to_csv.py --q $q --t 0 --n 50 --workload $w --base_path $BASE/ > $LOG/$q-0.log 2>&1 \
-    || { note[$q]="trans failed"; echo "  $q-0: trans failed (see $LOG/$q-0.log)"; continue; }
+    || { note[$q]="trans failed"; say "  $q-0: trans failed (see $LOG/$q-0.log)"; continue; }
   same="same as released"
   cmp -s $d/sample-50.csv data/imdb-new/$q-0_$w/sample-50.csv || same="DIFFERS from released"
   only=$($PY ep_tools/runnable.py --q $q --check $d/sample-50.csv $fixflag 2> $LOG/$q-0.skipped)
   nskip[$q]=$(grep -c . $LOG/$q-0.skipped)
   [ "$FORCE" = 1 ] && rm -rf $d/error_profile
-  nrun[$q]=0 nkept[$q]=0 ntodo_to[$q]=0
+  nrun[$q]=0 nkept[$q]=0 ntodo_to[$q]=0 npart[$q]=0
   for k in ${(s:,:)only}; do
     (( nrun[$q]++ ))
     profile $q $k
@@ -153,8 +177,9 @@ for q in ${(s:,:)templates}; do
       (( ntodo_to[$q]++ )); continue
     fi
     work+=("$q $k")
+    [ -s $CA/$q-0/$k.jsonl ] && (( npart[$q]++ ))
   done
-  echo "  $q-0: sample-50.csv $same; ${nrun[$q]} runnable, ${nkept[$q]} done before, ${ntodo_to[$q]} timed out before, ${nskip[$q]} not runnable"
+  say "  $q-0: sample-50.csv $same; ${nrun[$q]} runnable, ${nkept[$q]} done before, ${npart[$q]} resume part way, ${ntodo_to[$q]} timed out before, ${nskip[$q]} not runnable"
 done
 if [ "$FORCE" = 1 ] || [ "$RETRY_TIMEOUT" = 1 ]; then
   for qk in $work; do grep -vx "${qk} [0-9]*" $TO > $TO.new; mv $TO.new $TO; done
@@ -164,8 +189,8 @@ fi
 total=${#work}
 done_n=0 ok_n=0 to_n=0 fail_n=0
 typeset -A running      # pid -> "q k"
+typeset -A started      # pid -> start time
 start=$EPOCHSECONDS
-tty=0 cols=160; [ -t 1 ] && { tty=1; cols=$(tput cols 2>/dev/null || echo 160); }
 
 hms() { printf '%d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 )) }
 
@@ -179,6 +204,10 @@ worker() {
   mkdir -p $QL/$q-0
   local tcmd=(); (( QLET_TIMEOUT > 0 )) && tcmd=(timeout -k 30 $QLET_TIMEOUT)
   local out=$QL/$q-0/$k.log; [ "$QUIET" = 1 ] && out=/dev/null
+  local cache=$CA/$q-0/$k.jsonl
+  [ "$PAR2QO_FASTCOUNT_CHECK" = 1 ] && cache=      # a verification run counts everything again
+  mkdir -p $CA/$q-0
+  PAR2QO_CACHE=$cache PAR2QO_PROGRESS=$PG/$q.$k \
   PGAPPNAME=${app[1,63]} $tcmd $PY gen_real_error_pqo.py --q $q --t 0 --n 50 --workload $w --gen_err_profile \
       --base_path $BASE/ --only $k $fixflag $seedflag > $out 2> $QL/$q-0/$k.log
   rc=$?
@@ -194,42 +223,68 @@ worker() {
     echo "fail $secs rc=$rc" > $ST/$q.$k
   elif [ ! -s $REPLY ]; then             # no usable point: empty profile
     echo "empty $secs" > $ST/$q.$k
+    rm -f $CA/$q-0/$k.jsonl
   else
     echo "ok $secs" > $ST/$q.$k
+    rm -f $CA/$q-0/$k.jsonl
   fi
+  rm -f $PG/$q.$k
+}
+
+bar() {                 # $1 done $2 total $3 width -> REPLY
+  local fill=0 e=""
+  (( $2 > 0 )) && fill=$(( $3 * $1 / $2 ))
+  (( fill > $3 )) && fill=$3
+  REPLY="${(l:$fill::#:)e}${(l:$(( $3 - fill ))::.:)e}"
+}
+
+sub_line() {            # one running querylet (pid) -> REPLY
+  local qk=${running[$1]} el=$(( EPOCHSECONDS - started[$1] )) eta=""
+  local f=$PG/${qk%% *}.${qk#* }
+  local -a a=(starting 0 0)
+  [ -s $f ] && a=(${=$(<$f)})
+  bar ${a[2]} ${a[3]} 20
+  (( a[2] > 0 && a[3] > a[2] )) && eta=" ETA $(hms $(( el * (a[3] - a[2]) / a[2] )))"
+  REPLY="$(printf '  %5s %-22s' ${qk%% *}-0 ${qk#* }) [$REPLY] ${a[1]} ${a[2]}/${a[3]}  $(hms $el)$eta"
 }
 
 draw() {
-  local el=$(( EPOCHSECONDS - start )) pct=0 eta="?" bar width=30 fill e=""
+  local el=$(( EPOCHSECONDS - start )) pct=0 eta="?" pid i
   (( total )) && pct=$(( 100 * done_n / total ))
   (( done_n )) && eta=$(hms $(( el * (total - done_n) / done_n )))
-  fill=$(( width * pct / 100 ))
-  bar="${(l:$fill::#:)e}${(l:$(( width - fill ))::.:)e}"
-  local now="${(j:, :)${(v)running}}"
-  local line="[$bar] $done_n/$total ${pct}% | ok $ok_n timeout $to_n fail $fail_n | $(hms $el) ETA $eta | $now"
-  if (( tty )); then printf '\r\e[K%s' "${line[1,$(( cols - 1 ))]}"; else print -r -- "$line"; fi
+  bar $done_n $total 30
+  local -a lines=("[$REPLY] $done_n/$total ${pct}% | ok $ok_n timeout $to_n fail $fail_n | $(hms $el) ETA $eta")
+  for pid in ${(onk)running}; do sub_line $pid; lines+=("$REPLY"); done
+  if (( tty )); then
+    clear_block
+    for (( i = 1; i <= ${#lines}; i++ )); do
+      (( i > 1 )) && printf '\n'
+      printf '%s' "${lines[$i][1,$(( cols - 1 ))]}"
+    done
+    prev_lines=${#lines}
+  else
+    print -r -l -- "${lines[@]}"
+  fi
 }
-
-say() { (( tty )) && printf '\r\e[K'; print -r -- "$*"; }
 
 cleanup() {
   say "interrupted: cancelling ${#running} running querylets"
   pkill -TERM -f "gen_real_error_pqo.py .*--base_path $BASE/" 2>/dev/null
   cancel_backends 'ep\_%'
   for qk in ${(v)running}; do profile ${=qk}; rm -f $REPLY.tmp; done
-  say "rerun the same command to resume"
+  say "rerun the same command to resume (part-way querylets continue from $CA)"
   exit 130
 }
 trap cleanup INT TERM
 
-echo "== generating $total querylet profiles (max ${QLET_TIMEOUT}s each, $JOBS at a time); logs in $QL/"
+say "== generating $total querylet profiles (max ${QLET_TIMEOUT}s each, $JOBS at a time); logs in $QL/"
 i=1 last_draw=0
 while (( i <= total || ${#running} )); do
   # reap
   for pid in ${(k)running}; do
     kill -0 $pid 2>/dev/null && continue
     wait $pid 2>/dev/null
-    qk=${running[$pid]}; unset "running[$pid]"
+    qk=${running[$pid]}; unset "running[$pid]" "started[$pid]"
     set -- ${=qk}
     st=$(cat $ST/$1.$2 2>/dev/null || echo "fail 0 lost")
     (( done_n++ ))
@@ -245,17 +300,17 @@ while (( i <= total || ${#running} )); do
   # dispatch
   while (( i <= total && ${#running} < JOBS )); do
     worker ${=work[$i]} &
-    running[$!]=${work[$i]}
+    running[$!]=${work[$i]} started[$!]=$EPOCHSECONDS
     (( i++ )); last_draw=0
   done
   if (( EPOCHSECONDS - last_draw >= (tty ? 1 : 60) )); then draw; last_draw=$EPOCHSECONDS; fi
   sleep 1
 done
-(( total )) && { draw; (( tty )) && echo; }
+(( total )) && { draw; (( tty )) && { echo; prev_lines=0; } }
 trap - INT TERM
 
 # ---- Phase C: m3 layout and summary
-echo "== m3 layout"
+say "== m3 layout"
 : > $LOG/summary.txt
 for q in ${(s:,:)templates}; do
   if [ -n "${note[$q]}" ]; then echo "$q-0: ${note[$q]}" >> $LOG/summary.txt; continue; fi
@@ -273,8 +328,9 @@ for q in ${(s:,:)templates}; do
   done
   echo "$q-0: ${nrun[$q]} runnable, $n_m3 profiles, $n_to timed out, $n_fail failed, $n_empty empty (this run), ${nskip[$q]} not runnable" >> $LOG/summary.txt
 done
-cat $LOG/summary.txt
-echo "this run: $ok_n ok, $to_n timed out, $fail_n failed in $(hms $(( EPOCHSECONDS - start )))"
-[ -s $TO ] && { echo "timed out (skipped by later runs unless RETRY_TIMEOUT=1): $TO"; awk '{printf "  %s-0 %s\n", $1, $2}' $TO; }
-(( fail_n )) && echo "failed (rerun to retry): $(grep -l '^fail' $ST/* | xargs -n1 basename | tr '\n' ' ')"
-echo "m3 profiles: $M3/<q>-0/ (manifest.csv per template); not runnable: $LOG/*.skipped"
+say "$(cat $LOG/summary.txt)"
+say "this run: $ok_n ok, $to_n timed out, $fail_n failed in $(hms $(( EPOCHSECONDS - start )))"
+[ -s $TO ] && say "timed out (skipped by later runs unless RETRY_TIMEOUT=1, which resumes them): $TO
+$(awk '{printf "  %s-0 %s\n", $1, $2}' $TO)"
+(( fail_n )) && say "failed (rerun to retry): $(grep -l '^fail' $ST/* | xargs -n1 basename | tr '\n' ' ')"
+say "m3 profiles: $M3/<q>-0/ (manifest.csv per template); not runnable: $LOG/*.skipped"

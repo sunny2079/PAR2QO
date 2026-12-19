@@ -42,6 +42,9 @@ OUT_NAME = None
 # RobDP: ep_tools/fastcount.Counter, set in __main__ (PAR2QO_FASTCOUNT=0: None,
 #   every count runs the released EXPLAIN ANALYZE)
 COUNTER = None
+# RobDP: ep_tools/fastcount.Progress (PAR2QO_PROGRESS), the per-querylet bar of
+#   run_error_profile.sh; the pair loop reports to it when COUNTER is None
+PROGRESS = None
 # global num
 # query_id = 7
 # t_id = 1
@@ -238,7 +241,9 @@ def gen_real_error(db: str, # name of databse
             if COUNTER is not None:
                 COUNTER.prefetch([q for (_, lc), (_, rc) in combinations for q in pair_sqls(lc, rc)])
 
-            for (id_1, left_condition), (id_2, right_condition) in combinations:
+            for n_pair, ((id_1, left_condition), (id_2, right_condition)) in enumerate(combinations):
+                if COUNTER is None and PROGRESS is not None:
+                    PROGRESS('pairs', n_pair, len(combinations), force=n_pair == 0)
             # for id_1, left_condition in enumerate(left_conditions):
             #     for id_2, right_condition in enumerate(right_conditions):
                 # right_condition = "k.keyword ='character-name-in-title'"
@@ -873,8 +878,9 @@ if __name__ == "__main__":
     if args.seed is not None:
         random.seed(args.seed)
     import postgres as _pg
-    from ep_tools.fastcount import from_env as _fastcount
+    from ep_tools.fastcount import from_env as _fastcount, Progress as _Progress
     COUNTER = _fastcount(_pg._pg_conninfo('imdbloadbase'), released_est_act_count)
+    PROGRESS = _Progress(os.environ.get('PAR2QO_PROGRESS') or None)
     #/home/lsh/PARQO_backend/data/imdb-robustness/category/db_instance_1/3-0_csv/error_profile/k-q3-t0-50.txt
     log_fname = f"{base_path}{q}-{t}_{workload}/log/error-profile-{q}-{t}.log"
     log_dir = os.path.dirname(log_fname)
